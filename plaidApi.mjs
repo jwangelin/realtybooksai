@@ -1,4 +1,4 @@
-import {createCipheriv, createDecipheriv, randomBytes} from 'node:crypto';
+import {createCipheriv, createDecipheriv, randomBytes, randomUUID} from 'node:crypto';
 import {createClient} from '@supabase/supabase-js';
 
 const plaidHosts = {
@@ -22,7 +22,7 @@ async function plaid(path, input) {
     body: JSON.stringify(input), signal: AbortSignal.timeout(30000)
   });
   const result = await response.json();
-  if (!response.ok) throw Error(result.error_message || 'Plaid request failed.');
+  if (!response.ok) { const error = Error(result.error_message || 'Plaid request failed.'); error.code=result.error_code; throw error; }
   return result;
 }
 
@@ -69,6 +69,7 @@ export async function handlePlaid(req, res, pathname) {
         user: {client_user_id: user.id}, client_name: 'RealtyBooks AI', products: ['transactions'],
         country_codes: ['US'], language: 'en'
       };
+      if(body.update){const {data:existing}=await db.from('plaid_connections').select('*').eq('account_id',account.id).eq('user_id',user.id).single();if(!existing)throw Error('Connect a bank first.');delete request.products;request.access_token=decrypt(existing);}
       if (process.env.PLAID_REDIRECT_URI) request.redirect_uri = process.env.PLAID_REDIRECT_URI;
       const result = await plaid('/link/token/create', request);
       send(res, 200, {link_token: result.link_token}); return true;
@@ -94,33 +95,53 @@ export async function handlePlaid(req, res, pathname) {
     const {data: connection, error: connectionError} = await db.from('plaid_connections').select('*').eq('account_id', account.id).eq('user_id', user.id).maybeSingle();
     if (connectionError) throw Error(connectionError.message);
     if (pathname === '/api/plaid/status') {
-      send(res, 200, {connected: Boolean(connection), institution_name: connection?.institution_name || ''}); return true;
+      send(res, 200, {connected: Boolean(connection), institution_name: connection?.institution_name || '', last_synced_at:connection?.last_synced_at || null, last_sync_error:connection?.last_sync_error || null, environment:process.env.PLAID_ENV || 'sandbox', automatic:true}); return true;
     }
     if (pathname !== '/api/plaid/sync') { send(res, 404, {error: 'Unknown endpoint.'}); return true; }
     if (!connection) throw Error('Connect this bank account first.');
-    const token = decrypt(connection);
-    let cursor = connection.sync_cursor || undefined;
-    let added = [], modified = [], removed = [], result;
-    do {
-      result = await plaid('/transactions/sync', {access_token: token, ...(cursor ? {cursor} : {}), count: 500});
-      added.push(...result.added); modified.push(...result.modified); removed.push(...result.removed);
-      cursor = result.next_cursor;
-    } while (result.has_more);
-    const rows = [...added, ...modified].filter(item => item.account_id === connection.plaid_account_id && !item.pending && item.amount !== 0).map(item => ({
-      user_id: user.id, account_id: account.id, source: 'plaid', external_id: item.transaction_id,
-      posted_on: item.date, description: (item.merchant_name || item.name || 'Bank transaction').slice(0, 300),
-      amount_cents: Math.round(-item.amount * 100)
-    }));
-    if (rows.length) {
-      const {error} = await db.from('bank_transactions').upsert(rows, {onConflict: 'user_id,account_id,source,external_id'});
-      if (error) throw Error(error.message);
-    }
-    // Plaid may replace a pending entry with a new posted ID. Pending entries are never imported.
-    // Keep removed posted entries for manual review rather than silently erasing reconciled history.
-    const {error: cursorError} = await db.from('plaid_connections').update({sync_cursor: cursor, updated_at: new Date().toISOString()}).eq('id', connection.id);
-    if (cursorError) throw Error(cursorError.message);
-    send(res, 200, {imported: rows.length, removed_for_review: removed.length}); return true;
+    const result=await syncConnection(db,connection);
+    send(res,200,result); return true;
   } catch (error) {
     send(res, 400, {error: error.message || 'Bank connection failed.'}); return true;
   }
 }
+
+// Database leases prevent a manual refresh and a background refresh from racing.
+export async function syncConnection(db,connection) {
+ const lockToken=randomUUID();
+ const {data:locked,error:lockError}=await db.from('plaid_connections').update({sync_lock_until:new Date(Date.now()+300000).toISOString(),sync_lock_token:lockToken}).eq('id',connection.id).or(`sync_lock_until.is.null,sync_lock_until.lt.${new Date().toISOString()}`).select().maybeSingle();
+ if(lockError)throw Error('Bank updates need the latest database migration.');
+ if(!locked)return {imported:0,syncing:true};
+ try {
+  const token=decrypt(locked);let added=[],modified=[],removed=[],cursor;
+  for(let attempt=0;attempt<3;attempt++) {
+   cursor=locked.sync_cursor || undefined;added=[];modified=[];removed=[];
+   try {let result;do {
+    result=await plaid('/transactions/sync',{access_token:token,...(cursor?{cursor}:{}),count:500});
+    added.push(...result.added);modified.push(...result.modified);removed.push(...result.removed);cursor=result.next_cursor;
+   }while(result.has_more);break;}catch(error){if(error.code!=='TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION'||attempt===2)throw error;}
+  }
+  const rows=[...added,...modified].filter(x=>x.account_id===locked.plaid_account_id&&!x.pending&&x.amount!==0).map(x=>({external_id:x.transaction_id,posted_on:x.date,description:(x.merchant_name||x.name||'Bank transaction').slice(0,300),merchant_name:x.merchant_name||null,amount_cents:Math.round(-x.amount*100)}));
+  const {error}=await db.rpc('apply_bank_sync',{p_connection_id:locked.id,p_lock_token:lockToken,p_cursor:cursor,p_rows:rows,p_removed:removed.map(x=>x.transaction_id)});if(error)throw error;
+  return {imported:rows.length,removed_for_review:removed.length,last_synced_at:new Date().toISOString()};
+ }catch(error){
+  await db.from('plaid_connections').update({last_sync_error:'Bank update failed. Try Sync now; reconnect if your bank requests it.',sync_lock_until:null,sync_lock_token:null}).eq('id',connection.id).eq('sync_lock_token',lockToken);
+  throw error;
+ }
+}
+let backgroundRunning=false;
+export async function runScheduledSync() {
+ if(!configured()||backgroundRunning)return;
+ backgroundRunning=true;
+ try {
+  const db=service();let offset=0;
+  while(true){
+   const {data,error}=await db.from('plaid_connections').select('*').order('id').range(offset,offset+99);
+   if(error)throw error;
+   for(const connection of data){if(connection.last_synced_at && Date.now()-new Date(connection.last_synced_at).getTime()<6*3600000)continue;try{await syncConnection(db,connection);}catch{console.warn('A scheduled bank update needs attention.');}}
+   if(data.length<100)break;offset+=100;
+  }
+ }catch{console.warn('Scheduled bank updates are unavailable. Check the database migration and server settings.');}
+ finally{backgroundRunning=false;}
+}
+export function startBankScheduler(){runScheduledSync();const timer=setInterval(runScheduledSync,15*60000);timer.unref();return timer;}
