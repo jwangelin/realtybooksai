@@ -18,3 +18,8 @@
 .import-settings input{padding:10px;border:1px solid #c8d6d2;border-radius:8px;background:white;color:inherit;font:inherit}
 .import-settings button{margin-top:22px}
 @media(max-width:640px){.import-settings button{margin-top:0}}
+.review-account{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:0 0 22px}
+.review-account label{font-size:14px;font-weight:600;color:#375743}
+.review-account select{max-width:100%;width:310px;min-width:0;padding:11px 36px 11px 13px;background:#fff;color:#213e2d;border:1px solid #cbd9ce;border-radius:9px;font:inherit;font-size:15px;cursor:pointer}
+.review-account .link-button{font-size:14px}
+@media(max-width:580px){.review-account{gap:8px}.review-account select{width:100%}}

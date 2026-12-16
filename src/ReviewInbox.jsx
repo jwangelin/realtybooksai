@@ -1,3 +1,4 @@
+import {reviewQueue} from './lib/reviewQueue';
 import React,{useEffect,useState} from 'react';
 import {CheckCircle2,Sparkles,ArrowRight,Receipt} from 'lucide-react';
 import {supabase} from './lib/supabase';
@@ -21,12 +22,21 @@ function BankReview({row,ledger,matches,role,onSaved,onNotice,onCommission,onAcc
  <div className="review-actions"><button className="button primary" disabled={busy||demo||(candidates.length>0&&!confirmSeparate)||(kind==='expense'&&!purpose.trim())} onClick={record}>{busy?'Working…':'Approve as '+(kind==='income'?'other income':'expense')}</button>{kind==='income'&&<button className="button subtle" onClick={onCommission}>Record commission</button>}<button className="button subtle" disabled={busy||demo} onClick={askAI}><Sparkles size={15}/> Ask AI</button><select aria-label="Transfer or personal money" defaultValue="" disabled={busy||demo} onChange={e=>{const type=e.target.value;e.target.value='';if(type)run(()=>rpc('record_nonbusiness_entry',{p_bank_id:row.id,p_type:type}));}}><option value="">Transfer or personal money…</option><option>Transfer between accounts</option><option>Personal / owner money</option></select><button className="link-button" onClick={()=>onAccount(row.account_id)}>More options <ArrowRight size={13}/></button></div></>}
  </article>;
 }
-export default function ReviewInbox({bank=[],ledger=[],matches=[],documents=[],accounts=[],role,onNotice,onSaved,onDocuments,onCommission,onAccount,demo}) {
- const open=bank.filter(x=>x.needs_review||(x.review_status!=='removed'&&x.review_status!=='ignored'&&!matches.some(m=>m.bank_transaction_id===x.id)));
- const docs=documents.filter(x=>x.status!=='approved'&&x.kind!=='statement');
+export default function ReviewInbox({accountId,onSelectAccount,bank=[],ledger=[],matches=[],documents=[],accounts=[],role,onNotice,onSaved,onDocuments,onCommission,onAccount,demo}) {
+ const selected=accounts.find(a=>a.id===accountId);
+ const {open,docs,counts,total}=reviewQueue({bank,matches,documents},selected?.id);
  const [visible,setVisible]=useState(20);
- return <><div className="page-heading"><div><span className="eyebrow">A FEW SMALL STEPS</span><h1>Review your books</h1><p>{open.length+docs.length?`${open.length} bank items and ${docs.length} documents need attention.`:'You are caught up with your imported activity.'}</p></div><button className="button subtle" onClick={onDocuments}><Receipt size={16}/> Add receipt</button></div>
+ function changeAccount(id){setVisible(20);onSelectAccount(id);}
+ const bankLabel=open.length===1?'1 bank item':open.length+' bank items';
+ return <><div className="page-heading"><div><span className="eyebrow">A FEW SMALL STEPS</span><h1>Review your books</h1>
+ <p aria-live="polite">{selected?`${selected.name} · ${bankLabel} to review`:`${bankLabel} and ${docs.length} ${docs.length===1?'document':'documents'} to review`}</p></div><button className="button subtle" onClick={onDocuments}><Receipt size={16}/> Add receipt</button></div>
+ <div className="review-account"><label htmlFor="review-account">Account</label>
+ <select id="review-account" value={selected?.id||''} onChange={event=>changeAccount(event.target.value)}>
+   <option value="">All accounts ({total})</option>
+   {accounts.map(a=><option key={a.id} value={a.id}>{a.name} ({counts.get(a.id)||0})</option>)}
+ </select>
+ {selected&&<button className="link-button" onClick={()=>changeAccount('')}>Show all accounts</button>}</div>
  {docs.length>0&&<section className="panel review-docs"><div><h2>{docs.length} documents ready to review</h2><p>Check extracted details and connect receipts to existing entries.</p></div><button className="button primary" onClick={onDocuments}>Review documents</button></section>}
  <div className="review-grid">{open.slice(0,visible).map(row=><BankReview key={row.id} row={{...row,account_name:accounts.find(x=>x.id===row.account_id)?.name||'Account'}} ledger={ledger} matches={matches} role={role} onNotice={onNotice} onSaved={onSaved} onCommission={onCommission} onAccount={onAccount} demo={demo}/>)}</div>{open.length>visible&&<button className="button subtle" onClick={()=>setVisible(n=>n+20)}>Show more</button>}
- {!open.length&&!docs.length&&<section className="panel empty-panel"><CheckCircle2 size={36}/><h2>All reviewed</h2><p>New bank activity and uploaded documents will appear here. Complete monthly statements in Accounts.</p><button className="button primary" onClick={()=>onAccount(accounts[0]?.id)}>Open accounts</button></section>}</>;
+ {!open.length&&!docs.length&&<section className="panel empty-panel"><CheckCircle2 size={36}/><h2>{selected?'All reviewed for '+selected.name:'All reviewed'}</h2><p>{selected?'No bank items need review for this account.':'New bank activity and uploaded documents will appear here. Complete monthly statements in Accounts.'}</p><button className="button primary" onClick={()=>onAccount(selected?.id||accounts[0]?.id)}>Open accounts</button></section>}</>;
 }
