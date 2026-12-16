@@ -1,12 +1,13 @@
 export const commonExpenses = ['Marketing & advertising','Lead generation','Software & subscriptions','Licensing & continuing education','Auto & transportation','Client gifts','Office supplies','Phone & internet','Insurance','Professional services','Business meals','Travel','Bank & payment fees','Other expense'];
 export const roleLabels = {realtor:'Realtor',loan_officer:'Loan officer',both:'Realtor & loan officer'};
+export const incomeCategories = ['Revenue share','Referral fees','Consulting','Bonus income','Reimbursements','Commission income','Other income'];
 export function categoriesFor(role='realtor') {
   return {
-    income: [...(role !== 'loan_officer' ? ['Revenue share','Referral fees','Consulting / BPO income'] : []), ...(role !== 'realtor' ? ['Origination fees','Processing fees'] : []), 'Bonus income','Reimbursements','Other income'],
+    income: incomeCategories,
     expense: [...(role !== 'loan_officer' ? ['Brokerage splits','Broker fees','MLS & association dues','Staging & photography','Desk fees'] : []), ...(role !== 'realtor' ? ['NMLS & licensing','Loan processing costs','Credit report fees'] : []), ...commonExpenses]
   };
 }
-export const allCategories = {income:[...new Set([...categoriesFor('both').income,'Commission income'])],expense:categoriesFor('both').expense};
+export const allCategories = categoriesFor('both');
 export const money = cents => new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format((cents || 0)/100);
 export const signed = entry => (['income','transfer_in'].includes(entry.kind) ? 1 : -1) * Number(entry.amount_cents);
 export const localDate = () => new Date().toLocaleDateString('en-CA');

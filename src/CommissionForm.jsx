@@ -5,10 +5,10 @@ import {supabase} from './lib/supabase';
 const dollars = cents => new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(cents / 100);
 const cents = value => Math.round(Number(value) * 100);
 
-export default function CommissionForm({accounts, userId, onClose, onSaved, onNotice,onDocument}) {
+export default function CommissionForm({accounts, userId, onClose, onSaved, onNotice,onDocument,initial={},onBack}) {
   const [form, setForm] = useState({
     date: new Date().toISOString().slice(0, 10),
-    property: '', gross: '', split: '', fees: '', account: '', notes: ''
+    property: '', gross: '', split: '', fees: '', account: '', notes: '', ...initial
   });
   const [busy, setBusy] = useState(false);
   const update = (field, value) => setForm(previous => ({...previous, [field]: value}));
@@ -51,6 +51,7 @@ export default function CommissionForm({accounts, userId, onClose, onSaved, onNo
   return <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
     <section className="modal" role="dialog" aria-modal="true" aria-label="Record commission">
       <header><div><small>REALTYBOOKS</small><h2>Record a commission</h2></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={20}/></button></header>
+      {onBack&&<button type="button" className="link-button" onClick={onBack}>Change income category</button>}
       <button className="button subtle commission-upload" onClick={onDocument}>Upload a commission statement instead</button><form onSubmit={save}>
         <div className="form-grid"><label>Date<input type="date" required value={form.date} onChange={event => update('date', event.target.value)}/></label><label>Deposit account<select value={form.account} onChange={event => update('account', event.target.value)}><option value="">Unassigned</option>{accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label></div>
         <label>Property or deal<input value={form.property} onChange={event => update('property', event.target.value)} placeholder="123 Main Street" maxLength="200"/></label>

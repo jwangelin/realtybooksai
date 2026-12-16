@@ -59,7 +59,7 @@ export async function handleAssistance(req,res,path) {
   if(path==='/api/assistant/category') {
    const {data:row}=await client.from('bank_transactions').select('description,amount_cents').eq('id',body.bank_id).eq('user_id',user.id).single();if(!row)throw Error('Bank transaction not found.');
    const kind=row.amount_cents>0?'income':'expense';
-   const schema=object({category:{type:'string',enum:allCategories[kind].filter(x=>x!=='Commission income')},confidence:{type:'string',enum:['high','medium','low']},reason:{type:'string'}});
+   const schema=object({category:{type:'string',enum:allCategories[kind]},confidence:{type:'string',enum:['high','medium','low']},reason:{type:'string'}});
    const result=await ai([{role:'user',content:[{type:'input_text',text:`Suggest a category for this ${kind}. Use low confidence for unknown merchants, deposits that might be transfers or commissions, and mixed personal/business spending. ${JSON.stringify(row)}`}]}],schema,'category_suggestion');send(res,200,{...result,source:'AI suggestion'});return;
   }
   send(res,404,{error:'Unknown assistant action'});
