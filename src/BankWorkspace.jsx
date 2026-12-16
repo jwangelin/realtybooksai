@@ -1,3 +1,5 @@
+import ImportSettings from './ImportSettings';
+import {dateKey,importStart,fromDate,displayDate} from './lib/importStart';
 import React, {useEffect, useMemo, useState} from 'react';
 import {FileUp, Link2, RefreshCw} from 'lucide-react';
 import {supabase} from './lib/supabase';
@@ -10,7 +12,25 @@ const signed = entry => (['income','transfer_in'].includes(entry.kind) ? 1 : -1)
 const today = () => new Date().toISOString().slice(0, 10);
 const startOfMonth = () => `${today().slice(0, 7)}-01`;
 
-export default function BankWorkspace({account, ledger, userId, onNotice,onSaved=()=>{},onReview=()=>{}}) {
+export default function BankWorkspace({start,account, ledger, userId, onNotice,onSaved=()=>{},onReview=()=>{}}) {
+  const [date,setDate]=useState(start);
+  useEffect(()=>setDate(start),[start]);
+
+  async function saveDate(){
+    if(date===start)return;
+    const data={[dateKey(account.id)]:date||null};
+    importStart({user_metadata:data},account.id);
+    const {error}=await supabase.auth.updateUser({data});
+    if(error)throw error;
+  }
+
+  async function saveSetting(){
+    setBusy(true);
+    try{await saveDate();onNotice('Import date saved for '+account.name+'.');}
+    catch(error){onNotice(error.message);}
+    finally{setBusy(false);}
+  }
+
   const [statementDocument,setStatementDocument]=useState(null);
   const [readingEnabled,setReadingEnabled]=useState(false);
   const [statementWarnings,setStatementWarnings]=useState([]);
@@ -108,6 +128,7 @@ export default function BankWorkspace({account, ledger, userId, onNotice,onSaved
   async function connectPlaid(updateMode=false) {
     setBusy(true);
     try {
+      await saveDate();
       const {link_token} = await plaidRequest('/api/plaid/link-token', {account_id: account.id,update:updateMode===true});
       sessionStorage.setItem('realtybooks_plaid_update',String(updateMode===true));
       sessionStorage.setItem('realtybooks_plaid_link_token', link_token);
@@ -121,6 +142,7 @@ export default function BankWorkspace({account, ledger, userId, onNotice,onSaved
     if (!pendingToken || !plaidAccountId) return;
     setBusy(true);
     try {
+      await saveDate();
       await plaidRequest('/api/plaid/exchange', {account_id: account.id, public_token: pendingToken, plaid_account_id: plaidAccountId, institution_name: institutionName});
       setPendingToken(''); setPlaidAccounts([]);
       setPlaidStatus({connected: true, institution_name: institutionName});
@@ -134,7 +156,7 @@ export default function BankWorkspace({account, ledger, userId, onNotice,onSaved
     try {
       const result = await plaidRequest('/api/plaid/sync', {account_id: account.id});
       setVersion(value => value + 1);onSaved();setPlaidStatus(current=>({...current,last_synced_at:result.last_synced_at,last_sync_error:null}));
-      onNotice(`Bank sync complete. ${result.imported} transaction rows received.`);
+      onNotice(`Bank sync complete. ${result.imported} transaction rows received.${result.skipped?' Skipped '+result.skipped+' earlier rows.':''}`);
     } catch (error) { onNotice(error.message); }
     finally { setBusy(false); }
   }
@@ -159,7 +181,7 @@ export default function BankWorkspace({account, ledger, userId, onNotice,onSaved
   const ready = range.start <= range.end && range.beginning !== '' && range.ending !== '' && Number.isSafeInteger(beginning) && Number.isSafeInteger(ending) && unmatched.length === 0 && difference === 0 && !periodBank.some(row=>row.needs_review);
 
   async function openFile(event) {
-    const file=event.target.files?.[0];if(!file)return;setBusy(true);setStatementWarnings([]);setStatementReadError('');
+    const file=event.target.files?.[0];if(!file)return;setBusy(true);setPreview([]);setStatementWarnings([]);setStatementReadError('');
     try {
       const kind=file.name.toLowerCase().endsWith('.csv')?'csv':'pdf';let parsed;
       if(kind==='pdf' && readingEnabled){
@@ -172,6 +194,13 @@ export default function BankWorkspace({account, ledger, userId, onNotice,onSaved
         parsed=kind==='pdf'?await rowsFromPdf(file):rowsFromCsv(await file.text());setStatementDocument(null);
       }
       if(!parsed.length)throw Error('No transaction rows were found. Enter the statement balances and review any bank activity already synced.');
+      const total=parsed.length;
+      parsed=fromDate(parsed,start);
+      if(total>parsed.length){
+        const message=`Skipped ${total-parsed.length} rows before ${displayDate(start)}.`;
+        setStatementWarnings(current=>[...current,message]);
+        if(!parsed.length){onNotice(message);return;}
+      }
       const consumed=new Set();
       parsed=parsed.map(row=>{const duplicate=bank.find(x=>!consumed.has(x.id)&&x.review_status!=='removed'&&x.review_status!=='ignored'&&x.posted_on===row.posted_on&&Number(x.amount_cents)===row.amount_cents&&normalizeMerchant(x.description)===normalizeMerchant(row.description));if(duplicate)consumed.add(duplicate.id);return {...row,skip:!!duplicate,duplicate:!!duplicate};});
       setSource(kind);setPreview(parsed);onNotice('Review the statement amounts and any duplicates before importing.');
@@ -183,6 +212,11 @@ export default function BankWorkspace({account, ledger, userId, onNotice,onSaved
     try {
       const invalid = preview.filter(row=>!row.skip).find(row => !row.posted_on || !row.description.trim() || !Number.isSafeInteger(row.amount_cents) || row.amount_cents === 0);
       if (invalid) throw Error('Correct every date, description, and amount before importing.');
+      const {data,error:authError}=await supabase.auth.getUser();
+      if(authError||data.user?.id!==userId)throw Error('Sign in again before importing.');
+      const cutoff=importStart(data.user,account.id);
+      if(cutoff && preview.some(row=>!row.skip && row.posted_on<cutoff))
+        throw Error('Uncheck rows before '+displayDate(cutoff)+' or change the import date.');
       const payload = await Promise.all(preview.filter(row=>!row.skip).map(async row => ({
         user_id: userId, account_id: account.id, source,
         external_id: await rowFingerprint(row), posted_on: row.posted_on,
@@ -217,14 +251,16 @@ export default function BankWorkspace({account, ledger, userId, onNotice,onSaved
     try {await rpc('finish_reconciliation',{p_account_id:account.id,p_start:range.start,p_end:range.end,p_beginning:beginning,p_ending:ending,p_document_id:statementDocument?.id||null});setVersion(v=>v+1);onSaved();onNotice('Your books match this statement. The period is now complete.');}catch(error){onNotice(error.message);}finally{setBusy(false);}
   }
 
+  const picker=<ImportSettings start={start} date={date} setDate={setDate} save={saveSetting} busy={busy || preview.length>0} pending={!!pendingToken}/>;
   return <div className="bank-workspace"><div className="reconciliation-steps"><span className="active">1. Bring in activity</span><span className={!unmatched.length?'active':''}>2. Review & match</span><span className={ready?'active':''}>3. Balance the statement</span></div>
     <section className="panel bank-section">
       <div className="panel-head"><div><h2>Bank statement for {account.name}</h2><p>Import activity, then match each bank line with the entries already in your books.</p></div></div>
-      <div className="plaid-controls"><button className="button primary" disabled={!plaidEnabled || busy || plaidStatus?.connected} onClick={()=>connectPlaid(false)}>Connect with Plaid</button>{plaidStatus?.connected && <><span>Connected: {plaidStatus.institution_name || 'Bank'}</span><button className="button subtle" disabled={busy} onClick={syncPlaid}>Sync now</button>{plaidStatus.last_sync_error&&<button className="button subtle" disabled={busy} onClick={()=>connectPlaid(true)}>Reconnect bank</button>}</>}{plaidStatus?.connected&&<span>Automatic updates every 6 hours · Last updated {plaidStatus.last_synced_at?new Date(plaidStatus.last_synced_at).toLocaleString():'Waiting for first update'}{plaidStatus.environment==='sandbox'?' · Test bank connection':''}{plaidStatus.last_sync_error?' · Update needs attention':''}</span>}{!plaidEnabled && <span>Plaid connection is being configured. Statement import is available now.</span>}</div>
-      {pendingToken && <div className="plaid-select"><label>Bank account to connect<select value={plaidAccountId} onChange={event => setPlaidAccountId(event.target.value)}>{plaidAccounts.map(item => <option key={item.id} value={item.id}>{item.name} {item.mask ? `••${item.mask}` : ''}</option>)}</select></label><button className="button primary" disabled={busy || !plaidAccountId} onClick={finishPlaid}>Use this account</button></div>}
-      <label className="button subtle bank-file"><FileUp size={17}/> Import statement CSV or PDF<input type="file" accept=".csv,.pdf,text/csv,application/pdf" onChange={openFile} disabled={busy}/></label>
+      {!pendingToken&&picker}
+      <div className="plaid-controls"><button className="button primary" disabled={!plaidEnabled || busy || !!pendingToken || plaidStatus?.connected} onClick={()=>connectPlaid(false)}>Connect with Plaid</button>{plaidStatus?.connected && <><span>Connected: {plaidStatus.institution_name || 'Bank'}</span><button className="button subtle" disabled={busy||date!==start} onClick={syncPlaid}>Sync now</button>{plaidStatus.last_sync_error&&<button className="button subtle" disabled={busy} onClick={()=>connectPlaid(true)}>Reconnect bank</button>}</>}{plaidStatus?.connected&&<span>Automatic updates every 6 hours · Last updated {plaidStatus.last_synced_at?new Date(plaidStatus.last_synced_at).toLocaleString():'Waiting for first update'}{plaidStatus.environment==='sandbox'?' · Test bank connection':''}{plaidStatus.last_sync_error?' · Update needs attention':''}</span>}{!plaidEnabled && <span>Plaid connection is being configured. Statement import is available now.</span>}</div>
+      {pendingToken && <>{picker}<div className="plaid-select"><label>Bank account to connect<select value={plaidAccountId} onChange={event => setPlaidAccountId(event.target.value)}>{plaidAccounts.map(item => <option key={item.id} value={item.id}>{item.name} {item.mask ? `••${item.mask}` : ''}</option>)}</select></label><button className="button primary" disabled={busy || !plaidAccountId} onClick={finishPlaid}>Use this account</button></div></>}
+      <label className="button subtle bank-file"><FileUp size={17}/> Import statement CSV or PDF<input type="file" accept=".csv,.pdf,text/csv,application/pdf" onChange={openFile} disabled={busy||date!==start||!!pendingToken}/></label>
       <p className="muted">PDF imports work for text-based statements. Review every extracted amount and its sign before importing; scanned PDFs need a CSV export.</p>
-      {preview.length > 0 && <div className="bank-preview"><h3>Review imported rows</h3><div className="bank-table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th>Amount (deposits +, withdrawals −)</th><th/><th>Include</th></tr></thead><tbody>{preview.map((row, index) => <tr key={index}><td><input type="date" value={row.posted_on || ''} onChange={event => setPreview(current => current.map((entry, i) => i === index ? {...entry, posted_on: event.target.value} : entry))}/></td><td><input value={row.description} onChange={event => setPreview(current => current.map((entry, i) => i === index ? {...entry, description: event.target.value} : entry))}/></td><td><input type="number" step="0.01" value={row.amount_cents / 100} onChange={event => setPreview(current => current.map((entry, i) => i === index ? {...entry, amount_cents: Math.round(Number(event.target.value) * 100)} : entry))}/></td><td><button className="link-button" onClick={() => setPreview(current => current.filter((_, i) => i !== index))}>Remove</button></td><td><label><input type="checkbox" checked={!row.skip} onChange={event=>setPreview(rows=>rows.map((r,i)=>i===index?{...r,skip:!event.target.checked}:r))}/>{row.duplicate?'Already imported?':'Include'}</label></td></tr>)}</tbody></table></div><div className="bank-actions"><button className="button subtle" onClick={() => setPreview([])}>Cancel</button><button className="button primary" disabled={busy} onClick={importRows}>Import {preview.filter(x=>!x.skip).length} rows</button></div></div>}
+      {preview.length > 0 && <div className="bank-preview"><h3>Review imported rows</h3><div className="bank-table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th>Amount (deposits +, withdrawals −)</th><th/><th>Include</th></tr></thead><tbody>{preview.map((row, index) => <tr key={index}><td><input type="date" min={start||undefined} value={row.posted_on || ''} onChange={event => setPreview(current => current.map((entry, i) => i === index ? {...entry, posted_on: event.target.value} : entry))}/></td><td><input value={row.description} onChange={event => setPreview(current => current.map((entry, i) => i === index ? {...entry, description: event.target.value} : entry))}/></td><td><input type="number" step="0.01" value={row.amount_cents / 100} onChange={event => setPreview(current => current.map((entry, i) => i === index ? {...entry, amount_cents: Math.round(Number(event.target.value) * 100)} : entry))}/></td><td><button className="link-button" onClick={() => setPreview(current => current.filter((_, i) => i !== index))}>Remove</button></td><td><label><input type="checkbox" checked={!row.skip} onChange={event=>setPreview(rows=>rows.map((r,i)=>i===index?{...r,skip:!event.target.checked}:r))}/>{row.duplicate?'Already imported?':'Include'}</label></td></tr>)}</tbody></table></div><div className="bank-actions"><button className="button subtle" onClick={() => setPreview([])}>Cancel</button><button className="button primary" disabled={busy} onClick={importRows}>Import {preview.filter(x=>!x.skip).length} rows</button></div></div>}
       {statementReadError&&<p role="alert" className="warning-text">{statementReadError}</p>}{statementWarnings.map((x,i)=><p className="warning-text" key={i}>{x}</p>)}<div className="bank-actions"><button className="button primary" onClick={onReview}>Review categories & suggested matches</button></div><div className="bank-table-scroll"><table><thead><tr><th>Bank date</th><th>Bank description</th><th>Amount</th><th>Match</th></tr></thead><tbody>{bank.filter(row=>!['ignored','removed'].includes(row.review_status)).map(row => { const linked = matches.filter(match => match.bank_transaction_id === row.id).map(match => bookRows.find(entry => entry.id === match.transaction_id)).filter(Boolean); const matched = linked.reduce((sum, entry) => sum + signed(entry), 0); return <tr key={row.id}><td>{row.posted_on}</td><td>{row.description}</td><td className="numeric">{money(row.amount_cents)}</td><td>{row.needs_review&&<span className="warning-text">Bank changed · </span>}<button className="link-button" disabled={row.needs_review} onClick={() => { setSelectedBank(row.id); setSelectedLedger([]); }}>{matched === row.amount_cents ? `Matched (${linked.length})` : <><Link2 size={14}/> Match entries</>}</button></td></tr>; })}</tbody></table>{!bank.length && <p className="muted">Import a bank statement to begin matching.</p>}</div>
     </section>
 

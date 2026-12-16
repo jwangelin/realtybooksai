@@ -1,3 +1,4 @@
+import {importStart,fromDate} from './src/lib/importStart.js';
 import {createCipheriv, createDecipheriv, randomBytes, randomUUID} from 'node:crypto';
 import {createClient} from '@supabase/supabase-js';
 
@@ -121,9 +122,12 @@ export async function syncConnection(db,connection) {
     added.push(...result.added);modified.push(...result.modified);removed.push(...result.removed);cursor=result.next_cursor;
    }while(result.has_more);break;}catch(error){if(error.code!=='TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION'||attempt===2)throw error;}
   }
-  const rows=[...added,...modified].filter(x=>x.account_id===locked.plaid_account_id&&!x.pending&&x.amount!==0).map(x=>({external_id:x.transaction_id,posted_on:x.date,description:(x.merchant_name||x.name||'Bank transaction').slice(0,300),merchant_name:x.merchant_name||null,amount_cents:Math.round(-x.amount*100)}));
+  const candidates=[...added,...modified].filter(x=>x.account_id===locked.plaid_account_id&&!x.pending&&x.amount!==0).map(x=>({external_id:x.transaction_id,posted_on:x.date,description:(x.merchant_name||x.name||'Bank transaction').slice(0,300),merchant_name:x.merchant_name||null,amount_cents:Math.round(-x.amount*100)}));
+  const {data:owner,error:ownerError}=await db.auth.admin.getUserById(locked.user_id);
+  if(ownerError||!owner?.user)throw Error('Unable to load bank import settings.');
+  const rows=fromDate(candidates,importStart(owner.user,locked.account_id));
   const {error}=await db.rpc('apply_bank_sync',{p_connection_id:locked.id,p_lock_token:lockToken,p_cursor:cursor,p_rows:rows,p_removed:removed.map(x=>x.transaction_id)});if(error)throw error;
-  return {imported:rows.length,removed_for_review:removed.length,last_synced_at:new Date().toISOString()};
+  return {imported:rows.length,skipped:candidates.length-rows.length,removed_for_review:removed.length,last_synced_at:new Date().toISOString()};
  }catch(error){
   await db.from('plaid_connections').update({last_sync_error:'Bank update failed. Try Sync now; reconnect if your bank requests it.',sync_lock_until:null,sync_lock_token:null}).eq('id',connection.id).eq('sync_lock_token',lockToken);
   throw error;
